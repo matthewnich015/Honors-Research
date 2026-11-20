@@ -27,7 +27,7 @@ sS, zS = "../Data/Street_Network_Small/Street_Network_Small.shp", "../Data/Zonin
 fS, dS = "../Data/FEMA_Flood_Zone_Polygons_Small/FEMA_Flood_Zone_Polygons_Small.shp", "../Data/Driveway_Polygons_Small/Driveway_Polygons_Small.shp"
 hS, tS = "../Data/Zoning_Historic_District_Polygons_Small/Zoning_Historic_District_Polygons_Small.shp", "../Data/Tree_Canopy/Tree_Canopy_2023.shp"
 # master data paths (default full area, change to test cases via functions)
-(parcelsPath, buildingFootprintPath, streetNetworkPath, zoningPath, floodplainsPath,
+(parcelsPath, buildingFootprintsPath, streetNetworkPath, zoningPath, floodplainsPath,
  historicDistrictsPath, drivewaysPath, treeCanopyPath) = pF, bF, sF, zF, fF, hF, dF, tF
 
 # === PRIVATE FUNCTIONS ================================================================================================
@@ -46,9 +46,10 @@ def SetDataPathsToSmallTest():
 # step 1 functions
 def CalculateSetbacks(fullParcel: gpd.GeoDataFrame, parcel: gpd.GeoDataFrame, setback: int):
     # do a negative buffer to get the new full parcel with setback
-    fullParcelSetback = fullParcel.buffer(-setback)
+    shrunk = fullParcel.set_index("Parcel_ID").geometry.buffer(-setback)
+    matched = gpd.GeoSeries(list(parcel["Parcel_ID"].map(shrunk)), index=parcel.index, crs=parcel.crs)
     parcelSetbacks = parcel.copy()
-    parcelSetbacks["geometry"] = parcel.geometry.intersection(fullParcelSetback)
+    parcelSetbacks["geometry"] = parcel.geometry.intersection(matched, align=False)
     return parcelSetbacks
 
 def CalculateLotCoverage(fullParcel: gpd.GeoDataFrame, buildingArea: float):
@@ -676,12 +677,7 @@ def ADUCheckParking(buildableArea: shapely.Polygon, frontYard: shapely.Polygon, 
 
 # misc. other
 # use this to seperate the front and back yard of a parcel
-def SplitFrontBackYard(parcel: shapely.Polygon):
-    # load data
-    driveways = gpd.read_file(drivewaysPath)
-    buildingFootprints = gpd.read_file(buildingFootprintsPath)
-    streetNetwork = gpd.read_file(streetNetworkPath)
-
+def SplitFrontBackYard(parcel: shapely.Polygon, driveways, buildingFootprints, streetNetwork):
     # find the bounding box polygon of the parcel and convert to edges
     bbox = parcel.minimum_rotated_rectangle
     coords = list(bbox.exterior.coords)
@@ -782,6 +778,7 @@ def Step0():
     historicDistricts = gpd.read_file(historicDistrictsPath)
     buildingFootprints = gpd.read_file(buildingFootprintsPath)
     driveways = gpd.read_file(drivewaysPath)
+    streetNetwork = gpd.read_file(streetNetworkPath)
 
     print("STEP 0: Removing parcels in non-residential zones, floodplains, or historic districts")
     # remove all parcels that are not residential zoned or are in a floodplain or historic district
@@ -832,7 +829,7 @@ def Step0():
 
     # split front and back yard
     print("STEP 0: Splitting front and back yard")
-    splitYards = filteredParcels.geometry.apply(SplitFrontBackYard).apply(pd.Series)
+    splitYards = filteredParcels.geometry.apply(lambda g: SplitFrontBackYard(g, driveways, buildingFootprints, streetNetwork)).apply(pd.Series)
     frontYards = gpd.GeoDataFrame({"Parcel_ID": splitYards.index, "geometry": splitYards["Front_Yard"]}, crs="EPSG:2283")
     backYards = gpd.GeoDataFrame({"Parcel_ID": splitYards.index, "geometry": splitYards["Front_Yard"]}, crs="EPSG:2283")
 
@@ -884,32 +881,34 @@ def Step1():
         result = result.loc[mask]
         result.to_file("../Output/S" + str(setback) + "/S" + str(setback) + ".gpkg", OVERWRITE="YES")
 
+    fp = fullParcels[fullParcels["Parcel_ID"].isin(parcels["Parcel_ID"])].copy()
+
     # Lot Coverage
     print("STEP 1: Calculating for lot coverages")
+    result = CalculateLotCoverage(fp, 190)
     for setback in setbacks:
         print("STEP 1: Calculating Lot Coverages for setback of " + str(setback) + " feet")
         base = gpd.read_file("../Output/S" + str(setback) + "/S" + str(setback) + ".gpkg")
-        result = CalculateLotCoverage(base, 17.65)
         for lotCoverage in lotCoverages:
-            result["Valid"] = result["lotCoverage"] > lotCoverage
+            result["Valid"] = result["lotCoverage"] < lotCoverage
             mask = result["Valid"] == True
-            result = result.loc[mask]
-            resultOutput = result.drop(columns=["lotCoverage", "totalArea", "areaExisting", "buildings"])
-            resultOutput.to_file("../Output/S" + str(setback) + "/L" + str(int(lotCoverage * 100)) +
+            newResult = result.loc[mask]
+            newResult = base.merge(newResult[["Parcel_ID"]], on="Parcel_ID")
+            newResult.to_file("../Output/S" + str(setback) + "/L" + str(int(lotCoverage * 100)) +
                            "/S" + str(setback) + "L" + str(int(lotCoverage * 100)) + ".gpkg", OVERWRITE="YES")
 
     # FAR
     print("STEP 1: Calculating for FARs")
+    result = CalculateFAR(fp, 190)
     for setback in setbacks:
         print("STEP 1: Calculating FARs for setback of " + str(setback) + " feet")
         base = gpd.read_file("../Output/S" + str(setback) + "/S" + str(setback) + ".gpkg")
-        result = CalculateFAR(base, 17.65)
         for FAR in FARs:
-            result["Valid"] = result["FAR"] > FAR
+            result["Valid"] = result["FAR"] < FAR
             mask = result["Valid"] == True
-            result = result.loc[mask]
-            resultOutput = result.drop(columns=["FAR", "totalArea", "areaExisting", "buildings"])
-            resultOutput.to_file("../Output/S" + str(setback) + "/F" + str(FAR).replace("0", "") +
+            newResult = result.loc[mask]
+            newResult = base.merge(newResult[["Parcel_ID"]], on="Parcel_ID")
+            newResult.to_file("../Output/S" + str(setback) + "/F" + str(FAR).replace("0", "") +
                            "/S" + str(setback) + "F" + str(FAR).replace("0", "") + ".gpkg", OVERWRITE="YES")
 
 
@@ -932,7 +931,7 @@ def Step2():
     treePreservation = ["noTreePreservation", "treePreservation"]
     frontBackYard = ["backOnly", "frontAndBack"]
     parkingOption = ["noParking", "parking"]
-    '''
+
     # housing type
     print ("STEP 2: Calculating for housing type")
     # split zoning for single family only
@@ -1023,8 +1022,8 @@ def Step2():
         # write to file
         parcels.to_file(path + setback + FARLC + housingType + treeOption + yardOption + "temp1.gpkg", OVERWRITE="YES")
 
+    '''
     # ADU number (CUT FROM PROJECT)
-    
     print ("STEP 2: Calculating for ADUNumber")
     for setback, FARLC, housingType, treeOption, yardOption in itertools.product(
     setbacks, FARLCs, housingTypes, treePreservation, frontBackYard):
