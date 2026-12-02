@@ -1,5 +1,6 @@
 # SCOPE: runs the calculations to determine the amount of ADUs allowed for each combination of variables
 
+import os
 import math
 import random
 import pandas as pd
@@ -9,6 +10,7 @@ import shapely
 import pathlib
 import itertools
 import rasterio
+from concurrent.futures import ProcessPoolExecutor
 
 # === GLOBAL VARIABLES =================================================================================================
 # full area data paths (38,683 parcels)]
@@ -83,16 +85,17 @@ def CalculateFAR(fullParcel: gpd.GeoDataFrame, buildingArea: float):
 
 # ADU checks
 # checks if an ADU can fit in a parcel. Can only check for one ADU, not multiple, and only checks for detatched
-def ADUCheckBasic(buildableArea: shapely.Polygon):
-    # check overall square feet
-    if buildableArea.area < 190:
-        return False
+def ADUCheckBasic(buildableArea: shapely.Polygon, parking=False, frontRotation=0.0):
     shapely.prepare(buildableArea)
 
     # create 2 polygons to test if they fit (square case and long case, general approximation for all cases)
     ADU1 = shapely.Polygon([(0, 0), (13.79, 0), (13.79, 13.79), (0, 13.79)])
     ADU2 = shapely.Polygon([(0, 0), (7, 0), (7, 27.15), (0, 27.15)])
+    parkingSpace = shapely.Polygon([(0, 0), (13, 0), (13, 20), (0, 20)])
     ADUSizes = [ADU1, ADU2]
+    if parking:
+        ADUSizes = [parkingSpace]
+    # create parking space polygon
 
     # find bounding box, rotation transformation, axis of rotation (centroid), and radius in both directions
     bBox = buildableArea.minimum_rotated_rectangle
@@ -126,7 +129,7 @@ def ADUCheckBasic(buildableArea: shapely.Polygon):
                 # check if the point is inside the buildable area, if it is mark inBounds True and continue
                 if point.intersects(buildableArea):
                     inBounds = True
-                    vars = {1: point.x, 2: point.y, 3: angle}
+                    vars = {1: point.x, 2: point.y, 3: angle} if not parking else {1: point.x, 2: point.y, 3: frontRotation}
 
             ADUT = shapely.affinity.translate(ADU, xoff=vars[1], yoff=vars[2])
             ADUT = shapely.affinity.rotate(ADUT, vars[3])
@@ -158,6 +161,11 @@ def ADUCheckBasic(buildableArea: shapely.Polygon):
                     while score < 189.9:
                         varsLast = vars.copy()
                         scoreLast = score
+
+                        # if parking, skip rotation
+                        if parking and currentVar == 3:
+                            currentVar = 1
+                            continue
 
                         # shift variable
                         if currentVar == 3:
@@ -409,21 +417,8 @@ def ADUCheckMulti(buildableArea: shapely.Polygon, numUnits):
         return buildableArea
 
 # checks if multiple ADUs and parking can fit in a parcel and returns the number that can fit
-def ADUCheckParking(buildableArea: shapely.Polygon, frontYard: shapely.Polygon, parcel: shapely.Polygon,
-                    driveways: gpd.GeoDataFrame, streetNetwork: gpd.GeoDataFrame):
-    # check overall square feet
-    if buildableArea.area < 485:
-        return False
-    shapely.prepare(buildableArea)
-
-    # find area of buildable area that overlaps with the front yard, the parking lot can only go here
-    frontYardBuildable = shapely.intersection(frontYard, buildableArea)
-
-    # check if there is minimum sqft for a parking lot in the front yard
-    if frontYardBuildable.area < 260:
-        return buildableArea
-    shapely.prepare(frontYardBuildable)
-
+def ADUCheckParking(buildableArea: shapely.Polygon, frontYardBuildable: shapely.Polygon, parcel: shapely.Polygon,
+                    driveways: gpd.GeoDataFrame, streetNetwork: gpd.GeoDataFrame, atDet: int, ex: int):
     # find angle of front edge of parcel, the parking lot will be locked to this angle
     # find the bounding box polygon of the parcel and convert to edges
     bbox = parcel.minimum_rotated_rectangle
@@ -494,186 +489,227 @@ def ADUCheckParking(buildableArea: shapely.Polygon, frontYard: shapely.Polygon, 
     radiusX = math.hypot(x[1] - x[0], y[1] - y[0]) / 2
     radiusY = math.hypot(x[2] - x[1], y[2] - y[1]) / 2
 
+    # do the same for front yard buildable
+    bBoxf = frontYardBuildable.minimum_rotated_rectangle
+    xf, yf = bBoxf.exterior.coords.xy
+    dxf, dyf = xf[1] - xf[0], yf[1] - yf[0]
+    anglef = math.degrees(math.atan2(dyf, dxf))
+    originf = shapely.geometry.Point(bBoxf.centroid.x, bBoxf.centroid.y)
+    radiusXf = math.hypot(xf[1] - xf[0], yf[1] - yf[0]) / 2
+    radiusYf = math.hypot(xf[2] - xf[1], yf[2] - yf[1]) / 2
+
     # find the score targets for each combination
     scoreTargets = [shapely.area(ADU1.buffer(5)) + 260, shapely.area(ADU2.buffer(5)) + 260]
 
-    # run optimization polygon containment method on both ADU combinations to see if they fit
-    fits = False
-    for i in  range(0, len(combinationList)):
-        if fits:
-            break
-        # set defaults (vars are posX, posY, rot for ADU and parking space, although parking space rotation is never changed)
-        vars = [None] * 6
-        vars[5] = parkingRotation
+    # 3 cases:
+    # at/det = 1 and ex = 1: can have an ADU and parking or just parking
+    # at/det = 1 and ex = 0: can have ADU and parking or nothing
+    # ad/det = 0 and ex = 1: can have parking or nothing
+    returnCode = 0 # default is pass
+    if buildableArea.area < 190 or frontYardBuildable.area < 260:
+        atDet = 0
+    if atDet == 1:
+        # preprocessing optimization
+        shapely.prepare(buildableArea)
+        shapely.prepare(frontYardBuildable)
 
-        # try 10 times to get them inside the polygon by placing randomly, this will get most cases very quickly
-        options = {}
-        for k in range(0, 10):
-            # randomize variables
-            for j in range(0, 2):
-                inBounds = False
-                while not inBounds:
-                    # find a random point in the bounding box
-                    x = random.uniform(origin.x - radiusX, origin.x + radiusX)
-                    y = random.uniform(origin.y - radiusY, origin.y + radiusY)
-                    point = shapely.affinity.rotate(shapely.geometry.Point(x, y), angle, origin=origin)
-                    # check if the point is inside the buildable area, if it is mark inBounds True and continue
-                    if j == 0 and point.intersects(buildableArea):
-                        inBounds = True
-                        vars[0] = point.x
-                        vars[1] = point.y
-                        vars[2] = angle
-                    # if checking for the parking space, it has to be in the front yard too and rotation isn't set
-                    elif j == 1 and point.intersects(frontYardBuildable):
-                        inBounds = True
-                        vars[3] = point.x
-                        vars[4] = point.y
-
-            # construct array of translated ADU and parking space (remember the second one is parking)
-            polyTs = []
-            for j in range(0, 2):
-                polyT = shapely.affinity.translate(combinationList[i][j], xoff=vars[j * 3 + 0], yoff=vars[j * 3 + 1])
-                polyT = shapely.affinity.rotate(polyT, vars[j * 3 + 2])
-                polyTs.append(polyT)
-            polyArray = np.array(polyTs, dtype=object)
-            # create a copy of the array with FSD built in to the ADU, use this for score and the previous one for penalty
-            polyArrayFSD = polyArray.copy()
-            ADU = polyArrayFSD[0]
-            ADU = ADU.buffer(5)
-            polyArrayFSD[0] = ADU
-
-            # find the scores and penalties
-            scores = [shapely.area(shapely.intersection(polyArrayFSD[0], buildableArea)),
-                      shapely.area(shapely.intersection(polyArrayFSD[1], frontYardBuildable))]
-            penalty = shapely.area(shapely.intersection(polyArray[0], polyArray[1]))
-
-            # evaluate scores and penalty
-            if sum(scores) > scoreTargets[i] - .1 and penalty < .1:
-                fits = True
+        # run optimization polygon containment method on both ADU combinations to see if they fit
+        fits = False
+        for i in  range(0, len(combinationList)):
+            if fits:
                 break
+            # set defaults (vars are posX, posY, rot for ADU and parking space, although parking space rotation is never changed)
+            vars = [None] * 6
+            vars[5] = parkingRotation
 
-            # add results into list
-            optionsList = []
-            optionsList.extend(vars)
-            optionsList.extend(scores)
-            optionsList.append(penalty)
-            options[str(k + 1)] = optionsList
+            # try 10 times to get them inside the polygon by placing randomly, this will get most cases very quickly
+            options = {}
+            for k in range(0, 10):
+                # randomize variables
+                for j in range(0, 2):
+                    inBounds = False
+                    while not inBounds:
+                        # find a random point in the bounding box (buildable are for ADU, front yard buildable for parking)
+                        if j == 0:
+                            x = random.uniform(origin.x - radiusX, origin.x + radiusX)
+                            y = random.uniform(origin.y - radiusY, origin.y + radiusY)
+                            point = shapely.affinity.rotate(shapely.geometry.Point(x, y), angle, origin=origin)
+                        elif j == 1:
+                            x = random.uniform(originf.x - radiusXf, originf.x + radiusXf)
+                            y = random.uniform(originf.y - radiusYf, originf.y + radiusYf)
+                            point = shapely.affinity.rotate(shapely.geometry.Point(x, y), anglef, origin=originf)
+                        # check if the point is inside the buildable area, if it is mark inBounds True and continue
+                        if j == 0 and point.intersects(buildableArea):
+                            inBounds = True
+                            vars[0] = point.x
+                            vars[1] = point.y
+                            vars[2] = angle
+                        # if checking for the parking space, it has to be in the front yard too and rotation isn't set
+                        elif j == 1 and point.intersects(frontYardBuildable):
+                            inBounds = True
+                            vars[3] = point.x
+                            vars[4] = point.y
 
-        # if that didn't work, assume it is a harder case and continue with the best 3 of 10
-        if not fits:
-            bestOptions = [options[str(1)], options[str(2)], options[str(3)]]
-            for j in range(4, 11):
-                worstIndex = bestOptions.index(min(bestOptions, key=lambda k: sum(k[-3:-1]) - k[-1]))
-                scoreCurrent = sum(options[str(j)][-3:-1])
-                scoreBestWorst = sum(bestOptions[worstIndex][-3:-1])
-                penaltyCurrent = options[str(j)][-1]
-                penaltyBestWorse = bestOptions[worstIndex][-1]
-                if scoreCurrent - penaltyCurrent > scoreBestWorst - penaltyBestWorse:
-                    bestOptions[worstIndex] = options[str(j)]
-
-        # for each of the best 3 of 10, run the optimization function
-        if fits:
-            break
-        scoreMaxADU = combinationList[i][0].buffer(5).area
-        for bestOption in bestOptions:
-            if not fits:
-                # set defaults
-                vars = bestOption[:-3]
-                scores = bestOption[-3:-1]
-                penalty = bestOption[-1]
-
-                varsShift = [1] * 5 # vars are: posXDir, posYDir, rotDir for ADU and parking space (but no rotation for parking space)
-                currentVar = 0
-                iteration = 1
-
-                # create list of polys, purpose is you only modify one at a time so its easier to store than recreate
+                # construct array of translated ADU and parking space (remember the second one is parking)
                 polyTs = []
                 for j in range(0, 2):
                     polyT = shapely.affinity.translate(combinationList[i][j], xoff=vars[j * 3 + 0], yoff=vars[j * 3 + 1])
                     polyT = shapely.affinity.rotate(polyT, vars[j * 3 + 2])
                     polyTs.append(polyT)
+                polyArray = np.array(polyTs, dtype=object)
+                # create a copy of the array with FSD built in to the ADU, use this for score and the previous one for penalty
+                polyArrayFSD = polyArray.copy()
+                ADU = polyArrayFSD[0]
+                ADU = ADU.buffer(5)
+                polyArrayFSD[0] = ADU
 
-                while sum(scores) < scoreTargets[i] - .05 or penalty > .1:
-                    # if iteration equals 2000, assume a loop and exit
-                    iteration += 1
-                    if iteration == 2000:
-                        break
+                # find the scores and penalties
+                scores = [shapely.area(shapely.intersection(polyArrayFSD[0], buildableArea)),
+                          shapely.area(shapely.intersection(polyArrayFSD[1], frontYardBuildable))]
+                penalty = shapely.area(shapely.intersection(polyArray[0], polyArray[1]))
 
-                    # if the score is max and the penalty is 0, skip
-                    skipADU = currentVar // 3 == 0 and scores[0] > scoreMaxADU - .01 and penalty < .1
-                    skipPark = currentVar // 3 == 1 and scores[1] > 260 - .01 and penalty < .1
-                    if skipADU or skipPark:
+                # evaluate scores and penalty
+                if sum(scores) > scoreTargets[i] - .1 and penalty < .1:
+                    fits = True
+                    break
+
+                # add results into list
+                optionsList = []
+                optionsList.extend(vars)
+                optionsList.extend(scores)
+                optionsList.append(penalty)
+                options[str(k + 1)] = optionsList
+
+            # if that didn't work, assume it is a harder case and continue with the best 3 of 10
+            if not fits:
+                bestOptions = [options[str(1)], options[str(2)], options[str(3)]]
+                for j in range(4, 11):
+                    worstIndex = bestOptions.index(min(bestOptions, key=lambda k: sum(k[-3:-1]) - k[-1]))
+                    scoreCurrent = sum(options[str(j)][-3:-1])
+                    scoreBestWorst = sum(bestOptions[worstIndex][-3:-1])
+                    penaltyCurrent = options[str(j)][-1]
+                    penaltyBestWorse = bestOptions[worstIndex][-1]
+                    if scoreCurrent - penaltyCurrent > scoreBestWorst - penaltyBestWorse:
+                        bestOptions[worstIndex] = options[str(j)]
+
+            # for each of the best 3 of 10, run the optimization function
+            if fits:
+                break
+            scoreMaxADU = combinationList[i][0].buffer(5).area
+            for bestOption in bestOptions:
+                if not fits:
+                    # set defaults
+                    vars = bestOption[:-3]
+                    scores = bestOption[-3:-1]
+                    penalty = bestOption[-1]
+
+                    varsShift = [1] * 5 # vars are: posXDir, posYDir, rotDir for ADU and parking space (but no rotation for parking space)
+                    currentVar = 0
+                    iteration = 1
+
+                    # create list of polys, purpose is you only modify one at a time so its easier to store than recreate
+                    polyTs = []
+                    for j in range(0, 2):
+                        polyT = shapely.affinity.translate(combinationList[i][j], xoff=vars[j * 3 + 0], yoff=vars[j * 3 + 1])
+                        polyT = shapely.affinity.rotate(polyT, vars[j * 3 + 2])
+                        polyTs.append(polyT)
+
+                    while sum(scores) < scoreTargets[i] - .05 or penalty > .1:
+                        # if iteration equals 2000, assume a loop and exit
+                        iteration += 1
+                        if iteration == 2000:
+                            break
+
+                        # if the score is max and the penalty is 0, skip
+                        skipADU = currentVar // 3 == 0 and scores[0] > scoreMaxADU - .01 and penalty < .1
+                        skipPark = currentVar // 3 == 1 and scores[1] > 260 - .01 and penalty < .1
+                        if skipADU or skipPark:
+                            currentVar = currentVar + 1 if currentVar < 4 else 0
+                            continue
+
+                        varsLast = vars.copy()
+                        scoresLast = scores.copy()
+                        penaltyLast = penalty
+
+                        # shift variable
+                        if currentVar % 3 == 2:
+                            variableShift = varsShift[currentVar] * 30
+                        else:
+                            maxScore = scoreMaxADU if currentVar // 3 == 0 else 260
+                            variableShift = (varsShift[currentVar] * 5 *
+                                             (1 - (scores[currentVar // 3] - penalty) / maxScore)) + (varsShift[currentVar] * .1)
+                        unshiftedVar = vars[currentVar] # used to undo later if shift decreases score
+                        vars[currentVar] += variableShift
+
+                        # translate corresponding poly with the shift for currentVar, then convert to array
+                        polyIndex = currentVar // 3
+                        if (currentVar % 3 == 0):
+                            polyT = shapely.affinity.translate(polyTs[polyIndex], xoff=variableShift)
+                        elif (currentVar % 3 == 1):
+                            polyT = shapely.affinity.translate(polyTs[polyIndex], yoff=variableShift)
+                        else:
+                            polyT = shapely.affinity.rotate(polyTs[polyIndex], variableShift)
+                        oldpolyT = polyTs[polyIndex] # used to undo later if shift decreases score
+                        polyTs[polyIndex] = polyT
+                        polyArray = np.array(polyTs, dtype=object)
+                        # create a copy of the array with FSD built in to the ADU, use this for score and the previous one for penalty
+                        polyArrayFSD = polyArray.copy()
+                        ADU = polyArrayFSD[0]
+                        ADU = ADU.buffer(5)
+                        polyArrayFSD[0] = ADU
+
+                        # find the scores and penalties
+                        scores = [shapely.area(shapely.intersection(polyArrayFSD[0], buildableArea)),
+                                  shapely.area(shapely.intersection(polyArrayFSD[1], frontYardBuildable))]
+                        penalty = shapely.area(shapely.intersection(polyArray[0], polyArray[1]))
+
+                        # evaluate scores and penalty
+                        if sum(scores) > scoreTargets[i] - .1 and penalty < .1:
+                            fits = True
+                            break
+
+                        # re-evaluate shift for next time based on results
+                        if (sum(scores) - penalty) - (sum(scoresLast) - penaltyLast) > 0:
+                            if vars[currentVar] - varsLast[currentVar] > 0:
+                                varsShift[currentVar] = 1  # if the shift helped and was positive, stay positive
+                            else:
+                                varsShift[currentVar] = -1  # if the shift helped and was negative, stay negative
+                        else:
+                            #print("didn't help")
+                            if vars[currentVar] - varsLast[currentVar] > 0:
+                                varsShift[currentVar] = -1  # if the shift didn't help and was positive, change to negative
+                            else:
+                                varsShift[currentVar] = 1  # if the shift didnt help and was negative, change to positive
+                            # if the shift didn't help, undo translation change (reset variable, ADUT, scores and penalties)
+                            vars[currentVar] = unshiftedVar
+                            polyTs[polyIndex] = oldpolyT
+                            scores = scoresLast
+                            penalty = penaltyLast
+
+                        # change currentVar
                         currentVar = currentVar + 1 if currentVar < 4 else 0
-                        continue
 
-                    varsLast = vars.copy()
-                    scoresLast = scores.copy()
-                    penaltyLast = penalty
-
-                    # shift variable
-                    if currentVar % 3 == 2:
-                        variableShift = varsShift[currentVar] * 30
-                    else:
-                        maxScore = scoreMaxADU if currentVar // 3 == 0 else 260
-                        variableShift = (varsShift[currentVar] * 5 *
-                                         (1 - (scores[currentVar // 3] - penalty) / maxScore)) + (varsShift[currentVar] * .1)
-                    unshiftedVar = vars[currentVar] # used to undo later if shift decreases score
-                    vars[currentVar] += variableShift
-
-                    # translate corresponding poly with the shift for currentVar, then convert to array
-                    polyIndex = currentVar // 3
-                    if (currentVar % 3 == 0):
-                        polyT = shapely.affinity.translate(polyTs[polyIndex], xoff=variableShift)
-                    elif (currentVar % 3 == 1):
-                        polyT = shapely.affinity.translate(polyTs[polyIndex], yoff=variableShift)
-                    else:
-                        polyT = shapely.affinity.rotate(polyTs[polyIndex], variableShift)
-                    oldpolyT = polyTs[polyIndex] # used to undo later if shift decreases score
-                    polyTs[polyIndex] = polyT
-                    polyArray = np.array(polyTs, dtype=object)
-                    # create a copy of the array with FSD built in to the ADU, use this for score and the previous one for penalty
-                    polyArrayFSD = polyArray.copy()
-                    ADU = polyArrayFSD[0]
-                    ADU = ADU.buffer(5)
-                    polyArrayFSD[0] = ADU
-
-                    # find the scores and penalties
-                    scores = [shapely.area(shapely.intersection(polyArrayFSD[0], buildableArea)),
-                              shapely.area(shapely.intersection(polyArrayFSD[1], frontYardBuildable))]
-                    penalty = shapely.area(shapely.intersection(polyArray[0], polyArray[1]))
-
-                    # evaluate scores and penalty
-                    if sum(scores) > scoreTargets[i] - .1 and penalty < .1:
-                        fits = True
-                        break
-
-                    # re-evaluate shift for next time based on results
-                    if (sum(scores) - penalty) - (sum(scoresLast) - penaltyLast) > 0:
-                        if vars[currentVar] - varsLast[currentVar] > 0:
-                            varsShift[currentVar] = 1  # if the shift helped and was positive, stay positive
-                        else:
-                            varsShift[currentVar] = -1  # if the shift helped and was negative, stay negative
-                    else:
-                        #print("didn't help")
-                        if vars[currentVar] - varsLast[currentVar] > 0:
-                            varsShift[currentVar] = -1  # if the shift didn't help and was positive, change to negative
-                        else:
-                            varsShift[currentVar] = 1  # if the shift didnt help and was negative, change to positive
-                        # if the shift didn't help, undo translation change (reset variable, ADUT, scores and penalties)
-                        vars[currentVar] = unshiftedVar
-                        polyTs[polyIndex] = oldpolyT
-                        scores = scoresLast
-                        penalty = penaltyLast
-
-                    # change currentVar
-                    currentVar = currentVar + 1 if currentVar < 4 else 0
-
-    if fits:
-        #for polyT in polyTs:
-            #buildableArea = buildableArea.difference(polyT) # cut out for testing
-        return True
+        if fits:
+            #for polyT in polyTs:
+                #buildableArea = buildableArea.difference(polyT) # cut out for testing
+            return returnCode # already returnCode = 0, best success, no further testing needed
+        elif ex == 0:
+            returnCode = 2 # fail in at/det and no ex to redeem with, no further testing needed
+            return returnCode
+    # at this point either at/det failed or ex only option, testing cases 1 and 3
+    if frontYardBuildable.area < 260:
+        ex = 0
+    if ex == 1:
+        # ADU and parking doesn't fit or not allowed. check if just parking fits
+        if ADUCheckBasic(frontYardBuildable, True, parkingRotation):
+            returnCode = 1
+        else:
+            returnCode = 2
     else:
-        return False
+        returnCode = 2
+    return returnCode
+
+
 
 # misc. other
 # use this to seperate the front and back yard of a parcel
@@ -858,8 +894,12 @@ def Step1():
     # existing building ADUs
     print("STEP 1: Finding valid existing buildings")
     parcels["existing"] = 0
-    for idx, parcel in parcels.geometry.items():
+    for idx, parcel in fullParcels.geometry.items():
         buildings = buildingFootprints[buildingFootprints.intersects(parcel)].copy()
+        # only keep buildings where >50% intersect the parcel
+        percentIn = buildings.geometry.intersection(parcel).area / buildings.geometry.area
+        buildings = buildings[percentIn > 0.5]
+
         if len(buildings) > 1:
             buildings["Area"] = buildings.geometry.area
             buildings = buildings.drop(buildings["Area"].idxmax())
@@ -913,6 +953,67 @@ def Step1():
 
 
 # === STEP 2: HOUSING TYPE, TREE PRESERVATION, FRONT/BACK YARD, ADU TYPE, ADU NUMBER, PARKING ==========================
+
+# prep for parellelization
+# per worker globals, used for parking parellelization
+G = {}
+
+def initWorker(driveways, streetNetwork, step0Parcels, fullParcels, frontYards, treeCanopy, parkingOption):
+    G["driveways"] = driveways
+    G["streets"] = streetNetwork
+    G["step0"] = step0Parcels
+    G["full"] = fullParcels
+    G["frontYards"] = frontYards
+    G["canopy"] = treeCanopy
+    G["parkingOption"] = parkingOption
+    # computed once per worker, reused by every combo
+    G["frontYardsUnion"] = frontYards.union_all()
+    G["canopyUnion"] = treeCanopy.union_all()
+    G["fullGeom"] = fullParcels.set_index("Parcel_ID").geometry
+
+def runCombo(combo):
+    setback, FARLC, housingType, treeOption, yardOption = combo
+    path = f"../Output/{setback}/{FARLC}/{housingType}/{treeOption}/{yardOption}/"
+    parcels = gpd.read_file(path + setback + FARLC + housingType + treeOption + yardOption + "temp1.gpkg")
+
+    # prep parking buildable area
+    PbuildableAreaAll = G["step0"].copy()
+    if treeOption == "treePreservation":
+        PbuildableAreaAll["geometry"] = PbuildableAreaAll.geometry.difference(G["canopyUnion"])
+    PbuildableAreaAll["geometry"] = PbuildableAreaAll.geometry.intersection(G["frontYardsUnion"])
+    frontGeom = PbuildableAreaAll.set_index("Parcel_ID").geometry
+
+    for parking in G["parkingOption"]:
+        pathlib.Path(path + parking).mkdir(parents=True, exist_ok=True)
+        parcelsOut = parcels.copy()
+
+        if len(parcelsOut) != 0 and parking == "parking":
+            parcelsTemp = parcelsOut.copy()
+            parcelsTemp["Full"] = parcelsTemp["Parcel_ID"].map(G["fullGeom"])
+            parcelsTemp["Front"] = parcelsTemp["Parcel_ID"].map(frontGeom)
+            parcelsTemp["AtDet"] = parcelsTemp[["Attached_Count", "Detached_Count"]].max(axis=1)
+            parcelsTemp["Ex"] = parcelsTemp["Existing_Count"]
+
+            parcelsOut = parcelsOut.loc[parcelsTemp.index].copy()
+            parcelsOut["Return_Code"] = parcelsTemp.apply(
+                lambda r: ADUCheckParking(r.geometry, r.Front, r.Full, G["driveways"], G["streets"], r.AtDet, r.Ex), axis=1)
+            parcelsOut = parcelsOut[parcelsOut["Return_Code"] != 2].copy()
+            parcelsOut.loc[parcelsOut["Return_Code"] == 1, ["Attached_Count", "Detached_Count"]] = 0
+            parcelsOut = parcelsOut.drop(columns="Return_Code")
+
+        # write to file
+        parcelsOut.to_file(path + parking + "/" + setback + FARLC + housingType + treeOption + yardOption + parking + ".gpkg", OVERWRITE="YES")
+    return
+
+def runAllCombos(setbacks, FARLCs, housingTypes, treePreservation, frontBackYard, parkingOption, driveways, streetNetwork,
+                 step0Parcels, fullParcels, frontYards, treeCanopy, workers=9):
+    combos = list(itertools.product(setbacks, FARLCs, housingTypes, treePreservation, frontBackYard))
+    with ProcessPoolExecutor(max_workers=workers,
+                             initializer=initWorker,
+                             initargs=(driveways, streetNetwork, step0Parcels, fullParcels, frontYards, treeCanopy, parkingOption)) as pool:
+        for r in pool.map(runCombo, combos, chunksize=1):
+            print(r)
+
 def Step2():
     print("STEP 2: Loading data")
     # Projected Coordinate System: NAD 1983 StatePlane Virginia North FIPS 4501 (US Feet)
@@ -931,7 +1032,7 @@ def Step2():
     treePreservation = ["noTreePreservation", "treePreservation"]
     frontBackYard = ["backOnly", "frontAndBack"]
     parkingOption = ["noParking", "parking"]
-
+    '''
     # housing type
     print ("STEP 2: Calculating for housing type")
     # split zoning for single family only
@@ -1021,8 +1122,8 @@ def Step2():
 
         # write to file
         parcels.to_file(path + setback + FARLC + housingType + treeOption + yardOption + "temp1.gpkg", OVERWRITE="YES")
-
-    '''
+    
+    #
     # ADU number (CUT FROM PROJECT)
     print ("STEP 2: Calculating for ADUNumber")
     for setback, FARLC, housingType, treeOption, yardOption in itertools.product(
@@ -1059,26 +1160,52 @@ def Step2():
     streetNetwork = gpd.read_file(streetNetworkPath)
     fullParcels = gpd.read_file("../Output/Full_Parcels.gpkg")
     frontYards = gpd.read_file("../Output/Front_Yards.gpkg")
+    step0Parcels = gpd.read_file("../Output/Step0_Parcels.gpkg")
 
+    runAllCombos(setbacks, FARLCs, housingTypes, treePreservation, frontBackYard, parkingOption, driveways, streetNetwork,
+                 step0Parcels, fullParcels, frontYards, treeCanopy)
+
+    ''' REPLACED WITH PARALLELIZED VERSION
     for setback, FARLC, housingType, treeOption, yardOption in itertools.product(
     setbacks, FARLCs, housingTypes, treePreservation, frontBackYard):
         path = ("../Output/" + setback + "/" + FARLC + "/" + housingType + "/" + treeOption + "/" + yardOption + "/")
         parcels = gpd.read_file(path + setback + FARLC + housingType + treeOption + yardOption + "temp1.gpkg")
+
+        # prep parking buildable area
+        PbuildableAreaAll = step0Parcels.copy()
+        PbuildableAreaAllT = PbuildableAreaAll.copy()
+        PbuildableAreaAllT["geometry"] = PbuildableAreaAll.geometry.difference(treeCanopy.union_all())
+        PbuildableAreaAll["geometry"] = PbuildableAreaAll.geometry.intersection(frontYards.union_all())
+        PbuildableAreaAllT["geometry"] = PbuildableAreaAll.geometry.intersection(frontYards.union_all())
+
         for parking in parkingOption:
             # create folder
             pathlib.Path(path + parking).mkdir(parents=True, exist_ok=True)
             # if there are valid parcels and is parking, find parcels that can fit a driveway
             if len(parcels.geometry) != 0 and parking == "parking":
+                # find the parking lot buildable area (parcel - structures - tree preservation if required)
+                PbuildAreaAll = PbuildableAreaAll if treeOption == "noTreePreservation" else PbuildableAreaAllT
+                PbuildableArea = parcels.copy()
+                PbuildableArea["geometry"] = parcels["Parcel_ID"].map(PbuildAreaAll.set_index("Parcel_ID").geometry)
+
+                # run the ADU fit function
                 parcelsTemp = parcels.copy()
                 parcelsTemp["Full"] = parcelsTemp["Parcel_ID"].map(fullParcels.set_index("Parcel_ID").geometry)
-                parcelsTemp["Front"] = parcelsTemp["Parcel_ID"].map(frontYards.set_index("Parcel_ID").geometry)
-                parcelsTemp["Valid"] = parcelsTemp.apply(lambda r: ADUCheckParking(r.geometry, r.Front, r.Full, driveways, streetNetwork), axis=1)
-                validIDs = parcelsTemp.loc[parcelsTemp["Valid"] == True, "Parcel_ID"]
-                parcels = parcels[parcels["Parcel_ID"].isin(validIDs)]
+                parcelsTemp["Front"] = parcelsTemp["Parcel_ID"].map(PbuildableArea.set_index("Parcel_ID").geometry)
+                parcelsTemp["AtDet"] = parcelsTemp[["Attached_Count", "Detached_Count"]].max(axis=1)
+                parcelsTemp["Ex"] = parcelsTemp["Existing_Count"]
+                # return 0: works with parking and ADU
+                # return 1: works with parking only (Existing_Count = 1)
+                # return 2: nothing works, fail, drop
+                parcels["Return_Code"] = parcelsTemp.apply(lambda r: ADUCheckParking(r.geometry, r.Front, r.Full, driveways, streetNetwork, r.AtDet, r.Ex), axis=1)
+                parcels = parcels[parcels["Return_Code"] != 2].copy() # drop all that failed
+                parcels.loc[parcels["Return_Code"] == 1, ["Attached_Count", "Detached_Count"]] = 0 # drop attached / existing for parking only ones
+                parcels.drop(columns=["Return_Code"], inplace=True)
+                print("file completed")
 
             # write to file
             parcels.to_file(path + parking + "/" + setback + FARLC + housingType + treeOption + yardOption + parking + ".gpkg", OVERWRITE="YES")
-
+    '''
 
 # === STEP 3: CONSOLIDATION ============================================================================================
 def Step3():
