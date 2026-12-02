@@ -88,6 +88,9 @@ def CalculateFAR(fullParcel: gpd.GeoDataFrame, buildingArea: float):
 def ADUCheckBasic(buildableArea: shapely.Polygon, parking=False, frontRotation=0.0):
     shapely.prepare(buildableArea)
 
+    if buildableArea < 190:
+        return False
+
     # create 2 polygons to test if they fit (square case and long case, general approximation for all cases)
     ADU1 = shapely.Polygon([(0, 0), (13.79, 0), (13.79, 13.79), (0, 13.79)])
     ADU2 = shapely.Polygon([(0, 0), (7, 0), (7, 27.15), (0, 27.15)])
